@@ -1,0 +1,13 @@
+[Unit]
+Description=Automatically lock touchpad while Minecraft is running
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/minecraft-touchpad-guard
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

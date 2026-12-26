@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Automatically lock the KDE touchpad while Minecraft is running."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+POLL_INTERVAL_SEC = 0.5
+STATE_VERIFY_TIMEOUT_SEC = 1.0
+DBUS_TIMEOUT_MSEC = 2000
+
+KWIN_BUS = "org.kde.KWin"
+KWIN_INPUT_MANAGER_PATH = "/org/kde/KWin/InputDevice"
+KWIN_INPUT_MANAGER_IFACE = "org.kde.KWin.InputDeviceManager"
+KWIN_INPUT_DEVICE_IFACE = "org.kde.KWin.InputDevice"
+DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+TOUCHPAD_BUS = "org.kde.touchpad"
+TOUCHPAD_PATH = "/modules/kded_touchpad"
+TOUCHPAD_IFACE = "org.kde.touchpad"
+
+STATE_DIR = Path.home() / ".local" / "state" / "minecraft-touchpad-guard"
+STATE_FILE = STATE_DIR / "state.json"
+
+JAVA_EXES = {"java", "javaw"}
+NATIVE_CLIENT_EXES = {"mcpelauncher-client"}
+
+CLIENT_MAIN_CLASSES = {
+    "net.minecraft.client.main.Main",
+    "net.minecraft.launchwrapper.Launch",
+    "net.fabricmc.loader.impl.launch.knot.KnotClient",
+    "net.fabricmc.loader.launch.knot.KnotClient",
+    "org.quiltmc.loader.impl.launch.knot.KnotClient",
+    "org.quiltmc.loader.launch.knot.KnotClient",
+    "org.prismlauncher.EntryPoint",
+    "org.multimc.EntryPoint",
+    "com.moonsworth.lunar.genesis.Genesis",
+    "com.moonsworth.lunar.patcher.LunarMain",
+    "net.badlion.client.Wrapper",
+    "io.github.zekerzhayard.forgewrapper.installer.Main",
+    "net.legacyfabric.loader.launch.knot.KnotClient",
+    "org.babric.loader.launch.knot.KnotClient",
+}
+
+SERVER_MAIN_CLASSES = {
+    "net.minecraft.server.Main",
+    "net.minecraft.server.MinecraftServer",
+    "net.fabricmc.loader.impl.launch.knot.KnotServer",
+    "net.fabricmc.loader.launch.knot.KnotServer",
+    "org.quiltmc.loader.impl.launch.knot.KnotServer",
+    "org.quiltmc.loader.launch.knot.KnotServer",
+}
+
+SERVER_MARKERS = {
+    "cpw.mods.fml.common.launcher.FMLServerTweaker",
+    "net.minecraftforge.fml.common.launcher.FMLServerTweaker",
+}
+
+MC_CLIENT_FLAGS = {
+    "--assetsDir",
+    "--assetIndex",
+    "--gameDir",
+    "--accessToken",
+    "--uuid",
+    "--userType",
+    "--versionType",
+}
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def parse_flags(argv: list[str]) -> dict[str, str]:
+    """Parse --flag value and --flag=value pairs from argv."""
+    flags: dict[str, str] = {}
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg.startswith("--"):
+            if "=" in arg:
+                key, val = arg.split("=", 1)
+                flags[key] = val
+            else:
+                val = argv[i + 1] if i + 1 < n and not argv[i + 1].startswith("--") else ""
+                flags[arg] = val
+        i += 1
+    return flags
+
+
+def normalize_exe_name(path: str) -> str:
+    if path.endswith(" (deleted)"):
+        path = path[: -len(" (deleted)")]
+    return os.path.basename(path)
+
+
+def match_minecraft_process(exe_name: str, comm: str, argv: list[str]) -> str | None:
+    """Return a non-sensitive reason string if the process is a Minecraft client."""
+    if exe_name in NATIVE_CLIENT_EXES or comm in NATIVE_CLIENT_EXES:
+        return exe_name or comm
+
+    is_java = exe_name in JAVA_EXES or (not exe_name and comm in JAVA_EXES)
+    if not is_java and argv:
+        is_java = normalize_exe_name(argv[0]) in JAVA_EXES
+    if not is_java or not argv:
+        return None
+
+    # Exclude dedicated servers explicitly.
+    for arg in argv[1:]:
+        if arg in SERVER_MAIN_CLASSES:
+            return None
+        if arg in SERVER_MARKERS:
+            return None
+        if arg == "nogui":
+            return None
+
+    flags = parse_flags(argv[1:])
+    launch_target = flags.get("--launchTarget", "").lower()
+    if "server" in launch_target:
+        return None
+
+    for arg in argv[1:]:
+        if arg in CLIENT_MAIN_CLASSES:
+            return arg
+
+    # Generic fallback for any launcher or custom client passing standard MC client args.
+    matched_flags = MC_CLIENT_FLAGS & flags.keys()
+    if "--assetsDir" in matched_flags and (len(matched_flags) >= 2 or "--version" in flags):
+        return "mc-client-flags"
+    if {"--gameDir", "--accessToken", "--version"}.issubset(flags.keys()):
+        return "mc-client-flags"
+
+    return None
+
+
+def find_minecraft_pids(uid: int) -> list[tuple[int, str]]:
+    """Scan /proc for Minecraft client processes owned by uid."""
+    matches: list[tuple[int, str]] = []
+    my_pid = os.getpid()
+
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return matches
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+
+        proc_dir = f"/proc/{pid}"
+        try:
+            if os.stat(proc_dir).st_uid != uid:
+                continue
+        except OSError:
+            continue
+
+        exe_name = ""
+        try:
+            exe_name = normalize_exe_name(os.readlink(f"{proc_dir}/exe"))
+        except OSError:
+            pass
+
+        comm = ""
+        try:
+            with open(f"{proc_dir}/comm", "r", encoding="utf-8", errors="replace") as fh:
+                comm = fh.read().strip()
+        except OSError:
+            continue
+
+        if exe_name in NATIVE_CLIENT_EXES or comm in NATIVE_CLIENT_EXES:
+            matches.append((pid, exe_name or comm))
+            continue
+
+        if exe_name and exe_name not in JAVA_EXES:
+            continue
+        if not exe_name and comm not in JAVA_EXES:
+            continue
+
+        try:
+            with open(f"{proc_dir}/cmdline", "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+
+        if not raw:
+            continue
+        argv = [part.decode("utf-8", errors="replace") for part in raw.rstrip(b"\x00").split(b"\x00")]
+        reason = match_minecraft_process(exe_name, comm, argv)
+        if reason is not None:
+            matches.append((pid, reason))
+
+    return matches
+
+
+def _load_gio() -> tuple[Any, Any]:
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    return Gio, GLib
+
+
+class TouchpadController:
+    """Controls KDE Plasma 6 Wayland touchpad state via KWin DBus."""
+
+    def __init__(self) -> None:
+        self._gio, self._glib = _load_gio()
+        self._bus: Any = None
+
+    def _get_bus(self) -> Any:
+        if self._bus is None or self._bus.is_closed():
+            self._bus = self._gio.bus_get_sync(self._gio.BusType.SESSION, None)
+        return self._bus
+
+    def get_touchpad_devices(self) -> list[tuple[str, bool]] | None:
+        """Return [(sys_name, enabled), ...] for disableable touchpads, or None on DBus error."""
+        try:
+            bus = self._get_bus()
+            res = bus.call_sync(
+                KWIN_BUS,
+                KWIN_INPUT_MANAGER_PATH,
+                DBUS_PROPS_IFACE,
+                "Get",
+                self._glib.Variant("(ss)", (KWIN_INPUT_MANAGER_IFACE, "devicesSysNames")),
+                self._glib.VariantType("(v)"),
+                self._gio.DBusCallFlags.NO_AUTO_START,
+                DBUS_TIMEOUT_MSEC,
+                None,
+            )
+            sys_names = res.unpack()[0]
+            touchpads: list[tuple[str, bool]] = []
+            for sys_name in sys_names:
+                props = bus.call_sync(
+                    KWIN_BUS,
+                    f"{KWIN_INPUT_MANAGER_PATH}/{sys_name}",
+                    DBUS_PROPS_IFACE,
+                    "GetAll",
+                    self._glib.Variant("(s)", (KWIN_INPUT_DEVICE_IFACE,)),
+                    self._glib.VariantType("(a{sv})"),
+                    self._gio.DBusCallFlags.NO_AUTO_START,
+                    DBUS_TIMEOUT_MSEC,
+                    None,
+                ).unpack()[0]
+                if props.get("touchpad") and props.get("supportsDisableEvents"):
+                    touchpads.append((sys_name, bool(props.get("enabled", True))))
+            return touchpads
+        except self._glib.Error as exc:
+            log(f"DBus error reading touchpad state: {exc.message}")
+            return None
+
+    def is_enabled(self) -> bool | None:
+        """Return True if any disableable touchpad is enabled, False if all disabled, None on error."""
+        devices = self.get_touchpad_devices()
+        if not devices:
+            return None
+        return any(enabled for _, enabled in devices)
+
+    def _wait_for_state(self, desired_enabled: bool) -> bool:
+        deadline = time.monotonic() + STATE_VERIFY_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            if self.is_enabled() is desired_enabled:
+                return True
+            time.sleep(0.05)
+        return self.is_enabled() is desired_enabled
+
+    def set_enabled(self, enabled: bool) -> bool:
+        method = "enable" if enabled else "disable"
+        try:
+            bus = self._get_bus()
+            bus.call_sync(
+                TOUCHPAD_BUS,
+                TOUCHPAD_PATH,
+                TOUCHPAD_IFACE,
+                method,
+                None,
+                None,
+                self._gio.DBusCallFlags.NO_AUTO_START,
+                DBUS_TIMEOUT_MSEC,
+                None,
+            )
+            if self._wait_for_state(enabled):
+                return True
+        except self._glib.Error as exc:
+            log(f"DBus error calling {TOUCHPAD_IFACE}.{method}: {exc.message}")
+
+        # Fallback: set enabled directly on each KWin touchpad input device.
+        devices = self.get_touchpad_devices()
+        if not devices:
+            return False
+        ok = True
+        try:
+            bus = self._get_bus()
+            for sys_name, _ in devices:
+                bus.call_sync(
+                    KWIN_BUS,
+                    f"{KWIN_INPUT_MANAGER_PATH}/{sys_name}",
+                    DBUS_PROPS_IFACE,
+                    "Set",
+                    self._glib.Variant("(ssv)", (KWIN_INPUT_DEVICE_IFACE, "enabled", self._glib.Variant("b", enabled))),
+                    None,
+                    self._gio.DBusCallFlags.NO_AUTO_START,
+                    DBUS_TIMEOUT_MSEC,
+                    None,
+                )
+        except self._glib.Error as exc:
+            log(f"DBus fallback error setting touchpad enabled={enabled}: {exc.message}")
+            ok = False
+        return ok and self._wait_for_state(enabled)
+
+
+def load_locked_state() -> bool:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return bool(data.get("locked_by_service", False))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def save_locked_state(locked: bool) -> None:
+    try:
+        if locked:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"locked_by_service": True}) + "\n", encoding="utf-8")
+            os.replace(tmp, STATE_FILE)
+        else:
+            STATE_FILE.unlink(missing_ok=True)
+    except OSError as exc:
+        log(f"Warning: failed to persist state to {STATE_FILE}: {exc}")
+
+
+def run_daemon() -> int:
+    uid = os.getuid()
+    touchpad = TouchpadController()
+    locked_by_service = load_locked_state()
+    mc_was_running = False
+    stopping = False
+
+    def handle_stop(signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    log("Started minecraft-touchpad-guard")
+
+    # Wait briefly at login for KWin / org.kde.touchpad if recovering from an unclean exit.
+    initial_mc = find_minecraft_pids(uid)
+    if locked_by_service and not initial_mc:
+        log("Recovering touchpad state after previous unclean exit")
+        for _ in range(30):
+            if stopping:
+                break
+            state = touchpad.is_enabled()
+            if state is True:
+                locked_by_service = False
+                save_locked_state(False)
+                break
+            if state is False and touchpad.set_enabled(True):
+                locked_by_service = False
+                save_locked_state(False)
+                log("Touchpad restored on startup")
+                break
+            time.sleep(0.5)
+
+    while not stopping:
+        mc_pids = find_minecraft_pids(uid)
+        mc_running = bool(mc_pids)
+
+        if mc_running and not mc_was_running:
+            if locked_by_service:
+                mc_was_running = True
+                log(f"Minecraft already running while locked ({mc_pids})")
+            else:
+                enabled = touchpad.is_enabled()
+                if enabled is True:
+                    if touchpad.set_enabled(False):
+                        locked_by_service = True
+                        save_locked_state(True)
+                        mc_was_running = True
+                        log(f"Minecraft detected {mc_pids}; touchpad locked")
+                elif enabled is False:
+                    locked_by_service = False
+                    save_locked_state(False)
+                    mc_was_running = True
+                    log(f"Minecraft detected {mc_pids}; touchpad was already locked, leaving as-is")
+
+        elif not mc_running and mc_was_running:
+            if locked_by_service:
+                enabled = touchpad.is_enabled()
+                if enabled is True:
+                    locked_by_service = False
+                    save_locked_state(False)
+                    mc_was_running = False
+                    log("Minecraft closed; touchpad was already unlocked")
+                elif enabled is False and touchpad.set_enabled(True):
+                    locked_by_service = False
+                    save_locked_state(False)
+                    mc_was_running = False
+                    log("Minecraft closed; touchpad unlocked")
+            else:
+                mc_was_running = False
+                log("Minecraft closed; touchpad state left unchanged")
+
+        if stopping:
+            break
+        time.sleep(POLL_INTERVAL_SEC)
+
+    if locked_by_service:
+        state = touchpad.is_enabled()
+        if state is True:
+            save_locked_state(False)
+        elif state is False and touchpad.set_enabled(True):
+            save_locked_state(False)
+            log("Shutting down; touchpad unlocked")
+        else:
+            log("Shutting down; keeping lock state for recovery on next start")
+
+    log("Stopped minecraft-touchpad-guard")
+    return 0
+
+
+def print_status() -> int:
+    uid = os.getuid()
+    touchpad = TouchpadController()
+    devices = touchpad.get_touchpad_devices()
+    mc_pids = find_minecraft_pids(uid)
+    locked = load_locked_state()
+    print(f"touchpad_devices={devices}")
+    print(f"minecraft_pids={mc_pids}")
+    print(f"locked_by_service={locked}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Auto-lock KDE touchpad while Minecraft is running.")
+    parser.add_argument("--status", action="store_true", help="Print current touchpad and Minecraft detection status.")
+    args = parser.parse_args()
+    if args.status:
+        return print_status()
+    return run_daemon()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
